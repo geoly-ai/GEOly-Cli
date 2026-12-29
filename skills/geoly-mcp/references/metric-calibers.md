@@ -12,9 +12,9 @@ number to quote. When in doubt, the headline KPI always comes from `get_brand_ov
 
 | Metric | Means | Denominator | Read from |
 |---|---|---|---|
-| **mentionRate** | % of answers that mention the brand | completed records | `get_brand_overview` (headline) |
+| **Visibility** = **mentionRate** | % of answers that mention the brand — the in-app "Visibility" everywhere (Overview KPI, brand board, prompt list, topic and prompt pages); same formula for your brand and competitors | completed records | `get_brand_overview` `aigvr.mentionRate` (headline) = `get_brand_board` `ownBrand.visibility`; per prompt `get_prompt_list` `geoMetrics.aigvr.mentionRate`, `get_prompt_detail` `overview.brandVisibilityScore`; per platform cell `get_platform_matrix` `visibility` |
 | **citationRate** | % of answers that cite a brand-owned URL | completed records (record-weighted) | `get_brand_overview` (headline) |
-| **AIGVR** | composite visibility score `m × (0.4·position + 0.25·frequency + 0.25·citation)` | completed records | `get_brand_overview` (headline) |
+| **AIGVR** (legacy composite score) | `m × (0.4·position + 0.25·frequency + 0.25·citation)` — **no longer shown in the app; not "visibility"** | completed records | historical keys only: `get_brand_overview` `aigvr.score` / `platformStats[].aigvrScore`, `get_prompt_list` `visibility` / `geoMetrics.aigvr.score`, Data API `visibility_score` (except `/reports/prompt-overview`) |
 | **Share of Mentions (SoM)** — prompt level | brand's share of mentioned answers vs the **auto-discovered / entity-layer** competitors of ONE prompt: brand somRanked records ÷ (somRanked + every competitor's mentioned records) | all brand-mentioned records of that prompt | `get_prompt_list` (`include_competitors=true`, `geoMetrics.som.share`) / `get_prompt_detail` (`overview.brandShare`, windowed) |
 | **Share of Mentions (SoM)** — cross-prompt | **records-based**: each brand counts at most once per AI answer, vs **automatically discovered** competitors | all brand-mentioned records | `get_platform_matrix` `dimension=competitor` (since 2026-07-24, was visibility-weighted) |
 | **Share of voice (SoV)** — the in-app KPI cell | your mentioned answers ÷ (yours + every **tracked** competitor's mentioned answers), counted answers only (tracked-brand caliber since 0.7.4) | counted answers in the window (UTC+8 business days, today included) | `get_brand_overview` (`shareOfVoice.share`) = `get_brand_board.ownBrand.share` — differs from `get_platform_matrix` SoM (discovered-brand denominator) |
@@ -27,10 +27,11 @@ Distinctions to never blur:
 - **mention ≠ citation** — mentioned by name vs an actual brand-owned URL referenced.
 - **citationRate (record-based) ≠ citation URL counts** — `get_citation_overview` counts
   URLs/domains, not records.
-- **AIGVR ≠ SoM** — absolute visibility vs relative share against competitors.
+- **Visibility (mention rate) ≠ SoM** — absolute visibility vs relative share against competitors.
+- **Visibility ≠ AIGVR** — the keys named `visibility` / `visibility_score` / `aigvr.score` on the prompt list, overview and Data API reports still carry the legacy AIGVR composite under their historical names; the in-app Visibility is the mention rate.
 - **Tracked caliber ≠ discovered-brand caliber** — `get_brand_board` counts **tracked brands** (your own brand + the competitors you track, matched by their tracked spellings) with one formula for you and rivals; `get_platform_matrix` counts raw discovered-brand surfaces (record-weighted). Same window, different row sets and denominators — never merge their numbers in one table.
 
-AIGVR formula reference: `V = m × (0.4·P + 0.25·F + 0.25·C)` where P = position score (1/pos),
+Legacy AIGVR formula reference (only to explain an old number): `V = m × (0.4·P + 0.25·F + 0.25·C)` where P = position score (1/pos),
 F = frequency `min(mentions,3)/3`, C = citation (brand-owned URL present = 1), m = mentioned
 multiplier. Aggregated **record-weighted** (each `prompt_record` counts equally) since release 3.11+.
 
@@ -48,7 +49,7 @@ The same name `citationRate` has **three legitimate values** — they differ on 
 
 A naive arithmetic mean of the daily series runs **~10–20 points higher** than the headline
 (low-volume days get equal weight). That gap is not a bug — it is two different statistics.
-For any KPI, quote the headline. The same caliber logic applies to mentionRate and AIGVR.
+For any KPI, quote the headline. The same caliber logic applies to mentionRate (Visibility).
 
 **Day axis**: `get_daily_trend`'s `date` is `record_date` truncated to a **UTC** day key, which
 is the in-app (UTC+8) business day **minus one** — the row labelled `2026-09-21` is the point
@@ -63,15 +64,17 @@ prompt-level breakdowns instead of re-deriving from raw citations.
 
 ## 3. Golden rules (apply every time)
 
-1. **KPI baseline = `get_brand_overview`.** Its `aigvr.{score,mentionRate,citationRate}`
-   are the headline numbers and match what the customer sees in the GEOly app. Quote these
-   for any "what is our citation/mention/visibility rate" question. Nothing else is the headline.
+1. **KPI baseline = `get_brand_overview`.** Its `aigvr.mentionRate` (Visibility),
+   `aigvr.citationRate`, `shareOfVoice.share` and `keyMetrics.avgPosition` are the headline
+   numbers and match what the customer sees in the GEOly app. Quote these for any "what is our
+   visibility / mention / citation rate" question. Nothing else is the headline; `aigvr.score`
+   is the legacy AIGVR composite, not visibility.
 2. **Never arithmetic-average a daily series.** `get_daily_trend` gives **per-day** rates. For a
    window number use `get_brand_overview`, the same call's `totals` (record-weighted window values),
    or re-aggregate daily rows **weighted by `completedRecords`**.
 3. **A gap in a daily line means "no monitoring ran that day", not "metric missing".**
-   Read `completedRecords` per row: 0 or an absent row = no collection that day. AIGVR,
-   mentionRate and citationRate share the same daily denominator, so they always have
+   Read `completedRecords` per row: 0 or an absent row = no collection that day.
+   mentionRate (Visibility), citationRate and the legacy aigvr share the same daily denominator, so they always have
    identical date coverage. If mention looks dense but citation looks sparse, you are reading
    a citation-event path, not the `brand_citations_daily` dataset.
 4. **Respect truncation.** Large responses are capped, and the marker differs by surface:
@@ -89,13 +92,20 @@ prompt-level breakdowns instead of re-deriving from raw citations.
   don't plot the gap as a zero.
 - **Citation rarity**: a brand is *mentioned* far more often than it is *cited* (own-domain
   URL referenced). Sparse citations is the nature of the data, not a defect.
+- **Gemini: read is not cited** (0.9.17): pages Gemini lists in its sources panel without citing them in the
+  answer do not count toward `citationRate` or the `get_citation_overview` board / table. `stats`,
+  `get_domain_detail`, `get_url_detail` and `get_prompt_citations` still include them and can read higher.
+  This holds for answers processed since 0.9.17 went live; older answers are not corrected and keep the old, higher
+  numbers, so do not report a Gemini citation drop across that day as a real decline.
 - **Pagination**: `get_prompt_list` returns `totalRows` / `totalPages` / `currentPage` —
   page until `currentPage == totalPages`; don't assume page 1 is complete. `prompts` is always
   an array; a top-level `_truncated: true` (+ `_totalCount` / `_shownCount`) means *this page*
   was cut to fit the output limit — lower `page_size`, it is not the end of the result set.
-- **Prompt-level visibility has two calibers**: `get_prompt_list` rows are **record-weighted**
-  (`geoMetrics.aigvr.score`, the table column); `get_prompt_detail.overview.brandVisibilityScore`
-  is the **per-day average** (the overview caliber). Same prompt, same window, different number.
+- **Prompt-level visibility = the prompt's mention rate**: `get_prompt_list`
+  `geoMetrics.aigvr.mentionRate` (the table's Visibility column; its change is
+  `geoMetrics.delta.mentionRate`) and `get_prompt_detail.overview.brandVisibilityScore` (the prompt
+  page) are the same statistic for the same window and platform. `geoMetrics.aigvr.score` /
+  `delta.visibility` are the legacy AIGVR composite — do not quote them as visibility.
 - **Mention rate numerator**: everything aligned to `position IS NOT NULL` (ranked) —
   `get_prompt_list geoMetrics.aigvr.mentionRate`, `get_prompt_detail.overview.mentionRate`,
   `get_prompt_list` `view="mention_rates"` `rankedRate`, `get_brand_overview.rankedCount`. The deprecated
@@ -137,9 +147,11 @@ prompt-level breakdowns instead of re-deriving from raw citations.
   `pooledMentionRate` / `candidateShare`) was retired in 0.7.4 — do not expect or quote those fields.
 - **`include_trend=true` is the `/overview` trend chart**, under the same filters as the board.
   `trend[].date` is the **UTC+8 business day**; every point carries the raw `completedRecords` /
-  `brandMentionedRecords` (and per-competitor `mentionedRecords`) — bucket weeks/months by
-  re-dividing those sums, never by averaging the daily percentages. `trend[].competitors` is
-  always the same fixed 4 entities (`trendCompetitors`), independent of `limit`.
+  `brandMentionedRecords` / `brandRankedRecords` / `brandRankSum` (and per-competitor `mentionedRecords` /
+  `rankedRecords` / `rankSum`) — bucket weeks/months by re-dividing those sums (avg rank = rankSum ÷
+  rankedRecords), never by averaging the daily percentages or daily ranks. `trend[].competitors` is
+  always the same fixed set (`trendCompetitors`: the top 6 the chart draws, or `trend_entity_ids` /
+  `"all"`), independent of `limit`.
 - **The trend is NOT one point per day of the window** — read `trendDays`, `trendFirstDay`,
   `trendLatestDay` before answering anything day-specific. Three kinds of days are dropped whole
   (numerator and denominator together): days before `coverage.floorDay`; any mid-window day the
@@ -211,7 +223,7 @@ disagrees with a fresh pull, the fresh pull wins:
    records-based Share of Mentions** (each brand counts at most once per answer ÷ all
    brand-mentioned records; both tools now also return `mentionedRecords`), and their
    competitor roster is now **automatically discovered brands** — not the user-tracked
-   competitor list (`get_competitor_list` returns the brand library — see §9). Old pulls used
+   competitor list (`get_competitor_list` returns the tracking list — see §9). Old pulls used
    visibility-weighted shares over tracked competitors and will not reconcile.
    `get_prompt_detail`'s per-prompt SoM stays visibility-based vs tracked competitors.
    *(Superseded 2026-09-20, see §9.)*
@@ -246,11 +258,16 @@ not reconcile field-by-field:
    sources model): **windowed** (`time_range`, default 30d) + `platform`, `platformMatrix`, and
    `sourceDomains` from citation facts with the source kind judged by your tracked brands' domains
    (0.7.4; `status` `unavailable` / `computing` means not ready, not zero citations). `overview.brandVisibilityScore` is the
-   per-day-average caliber. The old all-time payload (`recordsCount`, `citationsCount`,
+   prompt's Visibility (mention rate in the window). The all-time payload (`recordsCount`, `citationsCount`,
    `geoMetrics`, `platformRecords`) is only returned under `lifetime` with `include_lifetime=true`
-   (deprecated).
+   (deprecated); since 0.9.13 its `geoMetrics` / `brandCitationRecordsCount` use the verbatim rule over all time
+   (tracked competitors only, no deltas; `null` + `trackedComputing` while the first count runs, `null` + `trackedUnavailable` if that read fails), while
+   `performance` / `platformRecords` are still the raw stored `position` / `mentions` columns.
 3. **`get_prompt_record_detail`** adds `mentionedEntities` (entity layer + per-answer `stance`,
-   same source as the answer dialog); `mentionedBrands` and `competitors` are deprecated.
+   same source as the answer dialog); `mentionedBrands` and `competitors` are deprecated
+   (`mentionedBrands[].sentiment` keeps `equal` / `inferior` only when the answer mentions you on the verbatim
+   rule — the fact `displayed` is gated on, though both `displayed` sub-fields can still be `null` when there is no
+   rank / sentiment — else `not_compared`).
 4. **`get_prompt_list` `view="mention_rates"`** sorts by and leads with `rankedRate` / `rankedCount`
    (`position IS NOT NULL`, the `/prompts` caliber); `mentionRate` / `mentionCount`
    (`mentions > 0`) are deprecated. Numbers do not move today (the two predicates agree on
@@ -268,8 +285,10 @@ not reconcile field-by-field:
 Four project-scoped tools now read the **same functions the product pages use**. Where a field
 changed meaning it was renamed or removed, never silently re-valued:
 
-1. **`get_competitor_list` = the brand library** (Settings › Project › Brands), sourced from the
-   brand-entity layer instead of the legacy `competitor` table. A paged envelope
+1. **`get_competitor_list` = the brand list** (Settings › Project › Brands). *(Since 0.9.9 it reads
+   the tracking list — `tracked_brand`, the same rows the page and `get_brand_board` use — see the
+   end of this item; the entity-layer description below is what it read from 0.6.0 to 0.9.8.)*
+   Before 0.6.0 it read the legacy `competitor` table. A paged envelope
    (`rows[]`, `total`, `page`, `page_size`, `total_pages`, `counts`) — since 0.6.0; the earlier
    flat array overflowed the 60k output cap on libraries with a few hundred spellings and
    silently dropped rows. Rows carry `status: tracked | suggested | removed`; tracked rows
@@ -283,6 +302,17 @@ changed meaning it was renamed or removed, never silently re-valued:
    run past 1,000 spellings). Legacy `id` / `domains` / `aliases` / `isActive` stay for one release but are
    **mapped** from the entity layer (`id` = competitor row id only for user-added rows, else
    null; `domains` = `[root_domain]`; `aliases` = the same spellings as `names[]`).
+   **0.9.9 — tracking list.** The entity layer also counted brands the system recognised but that
+   are not on the tracking list, so the tool reported more "tracked" brands than the page shows
+   (and `remove_competitor` could not find them). Rows now come from the tracking list:
+   `status="tracked"` = own brand (`relation="own"`) + competitors (`relation="competitor"`) +
+   same-group brands (`relation="family"`); competitors = `relation="competitor"`. New keys
+   `tracked_brand_id`, `relation`, `source`, `tracked_name`; `entity_id` may be `null` on tracked
+   rows. `mentions_30d` = the page's 30-day number of answers naming the brand (`null` while it is
+   being computed). `names[]` = the configured tracked name + aliases (no learned spellings;
+   `names_offset` is ignored). `status="suggested"` = the page's discovered-brands panel (up to
+   200); `status="removed"` rows carry `removed_kind` (`user_removed` | `dismissed`). Legacy `id`
+   comes from the tracking list's legacy map. `get_brand_context.competitors` follows the same list.
 2. **`resolve_my_brand_public.bestMatch` is the /overview industry-profile decision**
    (domain root → exact normalized name / match terms → alias; each arm accepts only a single
    active public brand with public data). New `ambiguous` flag: `true` = collision, the app
