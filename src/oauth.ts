@@ -1,13 +1,12 @@
 /**
  * OAuth for the GEOly MCP endpoint — the "lazy auth" engine.
  *
- * Fully discovery-driven (no hardcoded auth endpoints):
+ * Discovery-driven OAuth with an optional GEOly registration check:
  *   1. Unauthenticated probe of the MCP endpoint → 401 with an RFC 9728
  *      WWW-Authenticate challenge pointing at the protected-resource metadata.
  *   2. PRM → authorization server metadata (authorize/token/registration).
- *   3. Dynamic Client Registration once per endpoint origin; the client id and
- *      the fixed loopback redirect set are persisted so we never trip the
- *      5/min/IP registration rate limit.
+ *   3. Reuse the registration for this origin unless it is missing on the server
+ *      or the requested redirect was never registered.
  *   4. Authorization-code + PKCE (S256) with a 127.0.0.1 loopback listener;
  *      the browser opens automatically and the URL is also printed to stderr.
  *
@@ -86,17 +85,19 @@ function tokenFresh(tokens: StoredTokens | undefined): tokens is StoredTokens {
 
 /**
  * Return a bearer token, running the lazy-auth browser flow if needed.
- * `forceLogin` (explicit `geoly auth login`) always runs a fresh flow.
+ * After a 401, a concurrent login may have saved a replacement. Never retry the rejected token.
  */
-export async function ensureAccessToken(ctx: Ctx, forceLogin = false): Promise<string> {
+export async function ensureAccessToken(ctx: Ctx, rejectedToken?: string): Promise<string> {
   if (ctx.staticToken) return ctx.staticToken;
 
-  if (!forceLogin) {
-    const creds = loadCredentials(ctx);
-    if (tokenFresh(creds?.tokens)) return creds!.tokens!.accessToken;
-  }
+  const peek = (): string | undefined => {
+    const tokens = loadCredentials(ctx)?.tokens;
+    if (tokenFresh(tokens) && tokens.accessToken !== rejectedToken) return tokens.accessToken;
+  };
+  const cached = peek();
+  if (cached) return cached;
 
-  if (!forceLogin && !autoAuthAllowed(ctx)) {
+  if (!autoAuthAllowed(ctx)) {
     throw new GeolyError('auth_expired', 'No valid credentials and automatic authorization is disabled', {
       hint: 'Run `geoly auth login` once (add --remote on machines without a browser). GEOLY_TOKEN is also accepted.',
       next: 'geoly auth login',
@@ -114,11 +115,7 @@ export async function ensureAccessToken(ctx: Ctx, forceLogin = false): Promise<s
     });
   }
 
-  const peek = (): string | undefined => {
-    const again = loadCredentials(ctx);
-    return tokenFresh(again?.tokens) ? again!.tokens!.accessToken : undefined;
-  };
-  return withAuthLock(ctx, async () => {
+  return withAuthLock(LOCK_PATH, async () => {
     // Another process may have finished the flow while we waited for the lock.
     const existing = peek();
     if (existing) return existing;
@@ -133,7 +130,7 @@ export async function login(ctx: Ctx): Promise<StoredTokens> {
     const creds = loadCredentials(ctx);
     return tokenFresh(creds?.tokens) ? creds!.tokens : undefined;
   };
-  return withAuthLock(ctx, () => runAuthorizationFlow(ctx), peek);
+  return withAuthLock(LOCK_PATH, () => runAuthorizationFlow(ctx), peek);
 }
 
 /**
@@ -163,23 +160,29 @@ export interface RemoteLoginStart {
  * print the URL. Nothing waits — step 2 is `completeRemoteLogin`.
  */
 export async function startRemoteLogin(ctx: Ctx): Promise<RemoteLoginStart> {
+  // A browser flow may be waiting for a callback. It must not block a switch to paste-code.
+  return withAuthLock(pendingAuthPath(ctx.profile) + '.lock', () => prepareRemoteLogin(ctx), () => undefined);
+}
+
+async function prepareRemoteLogin(ctx: Ctx): Promise<RemoteLoginStart> {
   // A sign-in started minutes ago by another command is still perfectly good: show its URL
   // again rather than registering a fresh client and orphaning the first pending state.
   const existing = readJson<PendingAuthFile>(pendingAuthPath(ctx.profile));
-  const currentClientId = loadCredentials(ctx)?.client?.clientId;
+  const redirectUri = `${endpointOrigin(ctx)}${REMOTE_REDIRECT_PATH}`;
+  const cached = await reusableClient(ctx, redirectUri);
   if (
     existing &&
     existing.origin === endpointOrigin(ctx) &&
     existing.expiresAt > Date.now() &&
     existing.authorizeUrl &&
-    existing.clientId === currentClientId // a pending for a client we no longer hold can't be completed
+    cached &&
+    existing.clientId === cached.clientId // a pending for a client we no longer hold can't be completed
   ) {
     printRemoteInstructions(existing.authorizeUrl);
     return { authorizeUrl: existing.authorizeUrl, redirectUri: existing.redirectUri };
   }
   const meta = await discover(ctx);
-  const redirectUri = `${endpointOrigin(ctx)}${REMOTE_REDIRECT_PATH}`;
-  const client = await ensureClient(ctx, meta, redirectUri);
+  const client = cached ?? (await registerClient(ctx, meta, redirectUri));
 
   const verifier = base64url(crypto.randomBytes(32));
   const challenge = base64url(crypto.createHash('sha256').update(verifier).digest());
@@ -272,12 +275,12 @@ export async function completeRemoteLogin(ctx: Ctx, code: string): Promise<Store
  * browser window; if the holder dies we take over.
  */
 async function withAuthLock<T>(
-  ctx: Ctx,
+  lockPath: string,
   fn: () => Promise<T>,
   peek: () => T | undefined,
 ): Promise<T> {
   ensureDir();
-  let acquired = tryAcquireLock();
+  let acquired = tryAcquireLock(lockPath);
   if (!acquired) {
     warn('geoly: another command is completing authorization — waiting for it…');
     const deadline = Date.now() + AUTH_TIMEOUT_MS;
@@ -285,7 +288,7 @@ async function withAuthLock<T>(
       await sleep(1000);
       const peeked = peek();
       if (peeked !== undefined) return peeked;
-      acquired = tryAcquireLock(); // holder died or finished without tokens — take over
+      acquired = tryAcquireLock(lockPath); // holder died or finished without tokens — take over
     }
     if (!acquired) {
       throw new GeolyError('auth_expired', 'Timed out waiting for another process to finish authorization');
@@ -294,7 +297,7 @@ async function withAuthLock<T>(
   // Ctrl+C during the browser wait must not leave a stale lock behind
   // (otherwise an immediate retry waits for the 190s stale takeover).
   const onSignal = (): void => {
-    removeFile(LOCK_PATH);
+    removeFile(lockPath);
     process.exit(130);
   };
   process.once('SIGINT', onSignal);
@@ -304,20 +307,20 @@ async function withAuthLock<T>(
   } finally {
     process.removeListener('SIGINT', onSignal);
     process.removeListener('SIGTERM', onSignal);
-    removeFile(LOCK_PATH);
+    removeFile(lockPath);
   }
 }
 
-function tryAcquireLock(): boolean {
+function tryAcquireLock(lockPath: string): boolean {
   try {
-    fs.writeFileSync(LOCK_PATH, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' });
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' });
     return true;
   } catch {
-    const held = readJson<{ at?: number }>(LOCK_PATH);
+    const held = readJson<{ at?: number }>(lockPath);
     if (!held?.at || Date.now() - held.at > LOCK_STALE_MS) {
-      removeFile(LOCK_PATH); // stale lock from a dead process
+      removeFile(lockPath); // stale lock from a dead process
       try {
-        fs.writeFileSync(LOCK_PATH, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' });
+        fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' });
         return true;
       } catch {
         return false;
@@ -332,7 +335,7 @@ function tryAcquireLock(): boolean {
 /** Full authorization-code + PKCE flow. Returns and persists fresh tokens. */
 async function runAuthorizationFlow(ctx: Ctx): Promise<StoredTokens> {
   const meta = await discover(ctx);
-  const client = await ensureClient(ctx, meta);
+  const client = (await reusableClient(ctx)) ?? (await registerClient(ctx, meta));
 
   const verifier = base64url(crypto.randomBytes(32));
   const challenge = base64url(crypto.createHash('sha256').update(verifier).digest());
@@ -437,17 +440,34 @@ async function discover(ctx: Ctx): Promise<AsMetadata> {
 }
 
 /**
- * Reuse the stored DCR client or register a new one (once per endpoint origin).
- * `extraRedirectUri` (the hosted paste-code page) is only added when a caller needs it:
- * a client registered before that page existed is re-registered on first `--remote` use,
- * which costs the user one more consent screen — acceptable for a one-time upgrade.
+ * Registration is cached before the browser opens. If consent never completed, the
+ * server may have removed it. An invalid_client page cannot notify the waiting CLI.
+ * Only a definitive negative lookup warrants spending a registration attempt.
  */
-async function ensureClient(ctx: Ctx, meta: AsMetadata, extraRedirectUri?: string): Promise<StoredClient> {
-  const existing = loadCredentials(ctx)?.client;
-  if (existing?.clientId && (!extraRedirectUri || existing.redirectUris.includes(extraRedirectUri))) {
-    return existing;
+async function reusableClient(ctx: Ctx, extraRedirectUri?: string): Promise<StoredClient | undefined> {
+  const client = loadCredentials(ctx)?.client;
+  if (!client?.clientId || (extraRedirectUri && !client.redirectUris.includes(extraRedirectUri))) return;
+  try {
+    const res = await fetch(`${endpointOrigin(ctx)}/api/auth/mcp/cli-registration`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_id: client.clientId }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (res.ok) {
+      const result = (await res.json()) as { registered?: boolean };
+      if (result?.registered === false) return;
+    } else {
+      await res.body?.cancel();
+    }
+  } catch {
+    // Older servers and transient failures keep the original authorization flow.
   }
+  return client;
+}
 
+async function registerClient(ctx: Ctx, meta: AsMetadata, extraRedirectUri?: string): Promise<StoredClient> {
   if (!meta.registration_endpoint) {
     throw new GeolyError('upstream_unavailable', 'Authorization server does not support dynamic client registration');
   }
@@ -587,15 +607,14 @@ async function startLoopback(registered: string[], expectedState: string): Promi
   return {
     server,
     port,
-    waitForCode: (timeoutMs) =>
-      Promise.race([
-        codePromise,
-        sleep(timeoutMs).then(() => {
-          throw new GeolyError('auth_expired', 'Timed out waiting for browser authorization', {
-            hint: 'Re-run the command, or use --no-browser and open the printed URL manually.',
-          });
-        }),
-      ]),
+    waitForCode: (timeoutMs) => {
+      const timer = setTimeout(() => {
+        rejectCode(new GeolyError('auth_expired', 'Timed out waiting for browser authorization', {
+          hint: 'Re-run the command, or use --no-browser and open the printed URL manually.',
+        }));
+      }, timeoutMs);
+      return codePromise.finally(() => clearTimeout(timer));
+    },
   };
 }
 

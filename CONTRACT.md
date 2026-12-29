@@ -239,6 +239,13 @@ Three ways in, picked in this order:
    plus any write tools chosen when the key was created; `geoly whoami` reports `auth: api-key`
    and the granted `writeTools`.
 
+Before reusing a cached client for browser or paste-code authorization, the CLI checks
+the registration with the endpoint origin. A confirmed missing registration triggers a new
+dynamic registration and a fresh authorization link. Older servers and failed checks keep
+the cached registration. The check sends only the public client ID. It does not run on
+ordinary calls with a valid token. After HTTP 401, the CLI can reuse a concurrent sign-in
+only if it produced a different token.
+
 - Auto-degrade: when `CI=true`, `GEOLY_NO_AUTO_AUTH=1`, or `--no-auto-auth` is set, missing
   credentials fail fast with exit code 3 instead of blocking.
 - `--org <id>` narrows the session to one organization (maps to the server-side org scope).
