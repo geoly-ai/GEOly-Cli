@@ -3,7 +3,7 @@ name: geoly-mcp
 description: "Use when querying or reporting on AI brand visibility through GEOly — via the geoly CLI (geoly run / geoly call) or the GEOly MCP server: routing a question to the right entry point, following the org/project discovery flow, quoting the correct KPI caliber, and avoiding metric-definition pitfalls. Triggers: GEOly; geoly CLI; GEO / AI-visibility reporting; citation rate, mention rate, AIGVR, Share of Model; daily trends; competitor, category whitespace, brand momentum; any call to get_brand_overview / get_daily_trend / get_prompt_* / get_citation_* / get_category_* / get_public_* tools."
 metadata:
   author: geoly
-  version: "0.9.8"
+  version: "0.9.18"
 ---
 
 # GEOly MCP
@@ -135,9 +135,13 @@ if they're behind — then proceed with their request either way:
 ## Core Principles
 
 **1. The KPI baseline is `get_brand_overview`.**
-Its `aigvr.{score,mentionRate,citationRate}` are the headline numbers and match what the
-customer sees in the GEOly app. Quote these for any "what is our citation/mention/visibility
-rate" question. Nothing else is the headline.
+Its `aigvr.mentionRate` (= **Visibility**: share of answers that mention the brand — the same
+number as `get_brand_board` `visibility`), `aigvr.citationRate`, `shareOfVoice.share` and
+`keyMetrics.avgPosition` are the headline numbers and match what the customer sees in the GEOly
+app. Quote these for any "what is our visibility / mention / citation rate" question. Nothing else
+is the headline. `aigvr.score` / `aigvrScore` / `visibility` on `get_prompt_list` are the legacy
+AIGVR composite under historical key names — no longer shown in the app; never call them
+visibility.
 
 **2. Never arithmetic-average a daily series.**
 `get_daily_trend` returns **per-day** rates; averaging them over-weights low-volume days and
@@ -147,12 +151,12 @@ window values), use `get_brand_overview`, or re-aggregate daily rows **weighted 
 references/metric-calibers.md.
 
 **3. A gap in a daily line means "no monitoring ran that day", not a missing metric.**
-Read `completedRecords` per row (0 or absent = no collection). AIGVR, mentionRate and
-citationRate share one daily denominator, so they always have identical date coverage.
+Read `completedRecords` per row (0 or absent = no collection). mentionRate (Visibility),
+citationRate and the legacy aigvr share one daily denominator, so they always have identical date coverage.
 
 **4. Verify the caliber before you quote a number.**
-mention ≠ citation; AIGVR ≠ Share of Model; record-rate ≠ URL counts; the competitor tool
-(`get_platform_matrix` `dimension=competitor`) is record-weighted, never the headline. If
+mention ≠ citation; Visibility (mention rate) ≠ Share of Model; record-rate ≠ URL counts; the
+competitor tool (`get_platform_matrix` `dimension=competitor`) is per platform, never the headline. If
 two numbers disagree, it is almost always a caliber/window/platform mismatch — reconcile, don't
 guess.
 
@@ -164,11 +168,11 @@ returns the project (key `brand`: its own brand's name, domain and profile field
 (with GA4 / Cloudflare readiness), today's dates on all three axes (UTC /
 business day / `record_date_key`), the first-collection state, the entitled platforms and which of
 them have data in the last 30 days, topic ids plus the filter universe (countries, `_none`), the
-tracked competitors on the **entity caliber** (the brand library — same rows as
-`get_competitor_list status="tracked"`, own brand excluded), the data window and remaining
+tracked competitors (the Settings › Project › Brands tracking list — same rows as
+`get_competitor_list status="tracked"` with `relation="competitor"`), the data window and remaining
 credits — so you do not spend separate calls on `get_current_date`, `get_topic_list` or
-`get_public_coverage` view=`platforms` (scope=brand) afterwards; `get_competitor_list` is still the tool for suggestions,
-removed brands and learned spellings.
+`get_public_coverage` view=`platforms` (scope=brand) afterwards; `get_competitor_list` is still the tool for suggestions
+and removed brands.
 
 **6. Recover from errors, don't loop.**
 A `402` / "subscription inactive" or a missing `get_public_*` tool is a gating signal, not a
@@ -396,12 +400,13 @@ decide by what you have:**
 ### Self / own monitoring (project-scoped)
 | You want… | Use |
 |---|---|
+| How GEOly works — what a metric means, a feature's behaviour, setup steps, plan/credit rules (docs, not the user's numbers) | `search_docs` → `read_doc` (free; docs.geoly.ai) |
 | Orientation first: project/org, today's dates, entitled + with-data platforms, topic & filter ids, entity-layer tracked competitors, credits | `get_brand_context` (free, once per run) |
-| Headline KPI (AIGVR / mention / citation rate, whole window) | `get_brand_overview` |
+| Headline KPI (Visibility = mention rate / citation rate / share of voice / avg rank, whole window) | `get_brand_overview` |
 | Daily/weekly **trend** of those metrics (the `/overview` trend chart) | `get_daily_trend` `breakdown="platform"` (or `"total"`); `totals` = the window values of the same rows |
 | This period **vs the previous one** (week-over-week, month-over-month) with `days_with_data` | `get_daily_trend` with `compare_previous=true` (per-row and `totals` `previous.*` / `delta.*`) |
 | A topic daily series / a text-defined **subset** daily series | `get_daily_trend` `breakdown="topic"`. Text subsets have no derived-layer filter: for a lasting split (e.g. branded / non-branded) move those prompts into a topic with `move_prompts_to_topic`, then read `breakdown="topic"` or `breakdown="total"` + `topic_ids` (picked up after the next derived refresh); for one window value of a text subset, `get_prompt_list` `search=<word>` → `summary` (include-only; matches prompt text or tag name). `prompt_text_include/exclude` went away with `query_analytics` (removed October 2026) |
-| Per-prompt visibility; search/list prompts (same calibers as the `/prompts` table; `summary` = the table's header bar) | `get_prompt_list` (per-prompt rate in `geoMetrics.aigvr.citationRate`; add `include_competitors=true` for SoM / competitors) |
+| Per-prompt visibility; search/list prompts (same calibers as the `/prompts` table; `summary` = the table's header bar) | `get_prompt_list` (per-prompt Visibility = `geoMetrics.aigvr.mentionRate`, its change `geoMetrics.delta.mentionRate`; citation rate in `geoMetrics.aigvr.citationRate`; add `include_competitors=true` for SoM / competitors) |
 | One prompt's windowed overview (visibility trend, Share of Mentions, competitor board, platform matrix, source domains — the `/prompts/[id]` page) | `get_prompt_detail` (`time_range` / `platform`) |
 | Which competitors does the AI prefer **instead of** us, answer by answer (`weLose` per rival — the page's "who beats you" board; no weWin/tie any more) | `get_verdict` `view="competitors"` |
 | Which cited sites ride along with **negative** aspect judgments of us (Verdict › Sources tab: `kind`, `citedRecords`, `negativeShare`) | `get_verdict` `view="sources"` (default 7d — the page shows 30d) |
@@ -417,7 +422,7 @@ decide by what you have:**
 | How AI *describes* the brand (verbatim) | `list_brand_answers` `view="mention_samples"`; vs rivals → `get_competitor_cooccurrence` |
 | Topic-level analysis | `get_topic_list` (ids, free) → `get_topic_analytics` (pass `topic_ids`) or `get_daily_trend` `breakdown="topic"` for day-level topic trends |
 | Sentiment (brand-wide distribution / daily trend / per platform — no verbatim highlights, use `list_brand_answers` `view="mention_samples"` for those) | `get_sentiment_dashboard` |
-| The brand library (own brand + tracked competitors + system suggestions + removed), same rows as Settings › Project › Brands | `get_competitor_list` (competitors = `status="tracked"` and `is_own_brand=false`) |
+| The brand list (own brand + tracked competitors + same-group brands, plus system suggestions and removed brands), same rows as Settings › Project › Brands | `get_competitor_list` (competitors = `status="tracked"` and `relation="competitor"`) |
 | Site AI-readiness audit | `get_audit_list` → `get_audit_detail` (the report header + single-page checks + fix copy in `checksMeta`) → `get_audit_detail` `section="pages"` for a site audit's per-page results / `fetch_quality=unusable` pages |
 | Traffic (if GA4 connected) | `get_traffic_data` `source="ga4"` (add `page_path` for one page). Whole-site vs AI-referred fields live in the same payload — see the catalog row before quoting a number; the page opens on 7d, the tool defaults to 30d |
 | AI crawlers hitting the site (if Cloudflare connected) | `get_traffic_data` `source="cloudflare"` — bots fetching pages, **not** visitors arriving from AI answers (that is `source="ga4"`). Two calibers to keep straight: `changes.blockedEvents` is always `null` (never computed), and `blockedEvents[]` is capped at 50 rows (`blocked_events_limit`) — quote per-crawler block counts from the uncapped `blockedCrawlerSummary` |
@@ -433,8 +438,8 @@ decide by what you have:**
 > `get_prompt_list` computes SoM / competitors only when you pass `include_competitors=true`
 > (default rows carry `competitorsDeferred: true` and omit `som` / `competitorMentions`, like the
 > page's first screen). `get_prompt_detail` is **windowed** (default 30 days) — its numbers are
-> not comparable to the old all-time payload (`include_lifetime=true` still returns that,
-> deprecated).
+> not comparable to the all-time payload (`include_lifetime=true` still returns it, deprecated;
+> its `geoMetrics` use the same verbatim "mentions you" rule, over all time).
 
 ### Public source domains (every token — no plan gate)
 | You want… | Use |
@@ -499,7 +504,8 @@ day-granular, not an instant); `get_domain_detail` / `get_url_detail` (page cali
 ```json
 { "tool": "get_brand_overview", "args": { "time_range": "30d" } }
 ```
-Read `aigvr.citationRate` / `aigvr.mentionRate` / `aigvr.score` — the report headline.
+Read `aigvr.mentionRate` (Visibility) / `aigvr.citationRate` / `shareOfVoice.share` /
+`keyMetrics.avgPosition` — the report headline.
 
 **Honest daily trend**
 ```json

@@ -268,7 +268,7 @@ export async function authedFetch(ctx: Ctx, url: string, init: RequestInit, dead
         next: ctx.staticToken ? undefined : 'geoly auth login',
       });
     }
-    token = await ensureAccessToken(ctx, true);
+    token = await ensureAccessToken(ctx, token);
     res = await attempt();
   }
   return res;

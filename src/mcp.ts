@@ -199,7 +199,7 @@ export class McpClient {
           if (!authRetried && !this.ctx.staticToken && autoAuthAllowed(this.ctx)) {
             authRetried = true;
             deadline.clear(); // an interactive re-auth may take minutes; it is not part of the deadline
-            token = await ensureAccessToken(this.ctx, true); // token expired → re-run browser flow
+            token = await ensureAccessToken(this.ctx, token); // token expired → re-run browser flow
             continue;
           }
           throw new GeolyError('auth_expired', 'Authentication failed (HTTP 401)', {
